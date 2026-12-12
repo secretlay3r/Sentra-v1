@@ -1,0 +1,188 @@
+﻿#include "Roam.h"
+#include "Capture.h"
+#include "../NavEngine/NavEngine.h"
+#include "../NavEngine/Controllers/Controller.h"
+
+bool CNavBotRoam::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
+{
+	static Timer tRoamTimer;
+	static std::vector<CNavArea*> vVisitedAreas;
+	static Timer tVisitedAreasClearTimer;
+	static CNavArea* pCurrentTargetArea = nullptr;
+	static int iConsecutiveFails = 0;
+
+
+	if (tVisitedAreasClearTimer.Run(60.f))
+	{
+		vVisitedAreas.clear();
+		iConsecutiveFails = 0;
+	}
+
+
+	if (!tRoamTimer.Run(2.f))
+		return false;
+
+	if (F::NavEngine.m_eCurrentPriority > PriorityListEnum::Patrol)
+		return false;
+
+
+	if (Vars::Misc::Movement::NavBot::Preferences.Value & Vars::Misc::Movement::NavBot::PreferencesEnum::DefendObjectives)
+	{
+		int iEnemyTeam = pLocal->m_iTeamNum() == TF_TEAM_BLUE ? TF_TEAM_RED : TF_TEAM_BLUE;
+
+		Vector vTarget;
+		const auto vLocalOrigin = pLocal->GetAbsOrigin();
+		bool bGotTarget = false;
+
+		switch (F::GameObjectiveController.m_eGameMode)
+		{
+		case TF_GAMETYPE_CP:
+			bGotTarget = F::NavBotCapture.GetControlPointGoal(vLocalOrigin, iEnemyTeam, vTarget);
+			break;
+		case TF_GAMETYPE_ESCORT:
+			bGotTarget = F::NavBotCapture.GetPayloadGoal(vLocalOrigin, iEnemyTeam, vTarget);
+			break;
+		default:
+			break;
+		}
+		if (bGotTarget)
+		{
+			if (auto pClosestNav = F::NavEngine.FindClosestNavArea(vTarget))
+			{
+
+				CBaseEntity* pClosestEnemy = nullptr;
+				float flBestDist = FLT_MAX;
+				for (auto pEntity : H::Entities.GetGroup(EGroupType::PLAYERS_ENEMIES))
+				{
+					if (!F::BotUtils.ShouldTarget(pLocal, pWeapon, pEntity->entindex()))
+						continue;
+
+					float flDist = pEntity->GetAbsOrigin().DistTo(pClosestNav->m_vCenter);
+					if (flDist > flBestDist)
+						continue;
+
+					flBestDist = flDist;
+					pClosestEnemy = pEntity;
+				}
+
+				Vector vVischeckPoint;
+				bool bVischeck = pClosestEnemy && flBestDist <= 1000.f;
+				if (bVischeck)
+				{
+					vVischeckPoint = pClosestEnemy->GetAbsOrigin();
+					vVischeckPoint.z += PLAYER_CROUCHED_JUMP_HEIGHT;
+				}
+
+				std::pair<CNavArea*, int> tHidingSpot;
+				if (F::NavBotCore.FindClosestHidingSpot(pClosestNav, vVischeckPoint, 5, tHidingSpot, bVischeck))
+				{
+					if (tHidingSpot.first->m_vCenter.DistTo(vLocalOrigin) <= 250.f)
+					{
+						F::NavEngine.CancelPath();
+						m_bDefending = true;
+						return true;
+					}
+					if (F::NavEngine.NavTo(tHidingSpot.first->m_vCenter, PriorityListEnum::Patrol, true, !F::NavEngine.IsPathing()))
+					{
+						m_bDefending = true;
+						return true;
+					}
+				}
+			}
+		}
+	}
+	m_bDefending = false;
+
+
+	if (pCurrentTargetArea && F::NavEngine.m_eCurrentPriority == PriorityListEnum::Patrol)
+		return true;
+
+
+	pCurrentTargetArea = nullptr;
+
+	std::vector<CNavArea*> vValidAreas;
+
+
+	for (auto& tArea : F::NavEngine.GetNavFile()->m_vAreas)
+	{
+
+		if (F::NavEngine.GetFreeBlacklist()->find(&tArea) != F::NavEngine.GetFreeBlacklist()->end())
+			continue;
+
+
+		if (tArea.m_iTFAttributeFlags & (TF_NAV_SPAWN_ROOM_BLUE | TF_NAV_SPAWN_ROOM_RED))
+			continue;
+
+
+		if (std::find(vVisitedAreas.begin(), vVisitedAreas.end(), &tArea) != vVisitedAreas.end())
+			continue;
+
+
+		float flDist = tArea.m_vCenter.DistTo(pLocal->GetAbsOrigin());
+		if (flDist < 500.f)
+			continue;
+
+		vValidAreas.push_back(&tArea);
+	}
+
+
+	if (vValidAreas.empty())
+	{
+
+		if (++iConsecutiveFails >= 3)
+		{
+			vVisitedAreas.clear();
+			iConsecutiveFails = 0;
+		}
+		return false;
+	}
+
+
+	iConsecutiveFails = 0;
+
+
+	std::vector<CNavArea*> vPotentialTargets;
+
+
+	for (auto pArea : vValidAreas)
+	{
+		float flDist = pArea->m_vCenter.DistTo(pLocal->GetAbsOrigin());
+		if (flDist > 2000.f)
+			vPotentialTargets.push_back(pArea);
+	}
+
+
+	if (vPotentialTargets.empty())
+	{
+		for (auto pArea : vValidAreas)
+		{
+			float flDist = pArea->m_vCenter.DistTo(pLocal->GetAbsOrigin());
+			if (flDist > 1000.f && flDist <= 2000.f)
+				vPotentialTargets.push_back(pArea);
+		}
+	}
+
+
+	if (vPotentialTargets.empty())
+		vPotentialTargets = vValidAreas;
+
+
+	for (size_t i = vPotentialTargets.size() - 1; i > 0; i--)
+	{
+		int j = rand() % (i + 1);
+		std::swap(vPotentialTargets[i], vPotentialTargets[j]);
+	}
+
+
+	for (auto pArea : vPotentialTargets)
+	{
+		if (F::NavEngine.NavTo(pArea->m_vCenter, PriorityListEnum::Patrol))
+		{
+			pCurrentTargetArea = pArea;
+			vVisitedAreas.push_back(pArea);
+			return true;
+		}
+	}
+
+	return false;
+}

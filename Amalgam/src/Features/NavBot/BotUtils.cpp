@@ -1,0 +1,597 @@
+﻿#include "BotUtils.h"
+#include "NavEngine/NavEngine.h"
+#include "../Simulation/MovementSimulation/MovementSimulation.h"
+#include "../Players/PlayerUtils.h"
+#include "../Misc/Misc.h"
+#include "../Aimbot/AimbotGlobal/AimbotGlobal.h"
+#include "../Misc/NamedPipe/NamedPipe.h"
+#include "../Ticks/Ticks.h"
+
+bool CBotUtils::HasMedigunTargets(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
+{
+	if (!Vars::Aimbot::Healing::AutoHeal.Value)
+		return false;
+
+	Vec3 vShootPos = F::Ticks.GetShootPos();
+	float flRange = pWeapon->GetRange();
+	for (auto pEntity : H::Entities.GetGroup(EGroupType::PLAYERS_TEAMMATES))
+	{
+		if (pEntity->entindex() == pLocal->entindex() || vShootPos.DistTo(pEntity->GetCenter()) > flRange)
+			continue;
+
+		if (pEntity->As<CTFPlayer>()->InCond(TF_COND_STEALTHED) ||
+			(Vars::Aimbot::Healing::HealPriority.Value == Vars::Aimbot::Healing::HealPriorityEnum::FriendsOnly &&
+			!H::Entities.IsFriend(pEntity->entindex()) && !H::Entities.InParty(pEntity->entindex())))
+			continue;
+
+		return true;
+	}
+	return false;
+}
+
+bool CBotUtils::ShouldAssist(CTFPlayer* pLocal, int iEntIdx)
+{
+	auto pEntity = I::ClientEntityList->GetClientEntity(iEntIdx);
+	if (!pEntity || pEntity->As<CBaseEntity>()->m_iTeamNum() != pLocal->m_iTeamNum())
+		return false;
+
+	if (!(Vars::Misc::Movement::NavBot::Preferences.Value & Vars::Misc::Movement::NavBot::PreferencesEnum::HelpFriendlyCaptureObjectives))
+		return true;
+
+	if (F::PlayerUtils.IsIgnored(iEntIdx)
+		|| H::Entities.InParty(iEntIdx)
+		|| H::Entities.IsFriend(iEntIdx))
+		return true;
+
+	return false;
+}
+
+ShouldTargetEnum::ShouldTargetEnum CBotUtils::ShouldTarget(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, int iEntIdx)
+{
+	auto pEntity = I::ClientEntityList->GetClientEntity(iEntIdx)->As<CBaseEntity>();
+	if (!pEntity || !pEntity->IsPlayer())
+		return ShouldTargetEnum::Invalid;
+
+	auto pPlayer = pEntity->As<CTFPlayer>();
+	if (!pPlayer->IsAlive() || pPlayer == pLocal)
+		return ShouldTargetEnum::Invalid;
+
+#ifdef TEXTMODE
+	if (auto pResource = H::Entities.GetResource(); pResource && F::NamedPipe.IsLocalBot(pResource->m_iAccountID(iEntIdx)))
+		return ShouldTargetEnum::DontTarget;
+#endif
+
+	if (F::PlayerUtils.IsIgnored(iEntIdx))
+		return ShouldTargetEnum::DontTarget;
+
+	if (Vars::Aimbot::General::Ignore.Value & Vars::Aimbot::General::IgnoreEnum::Friends && H::Entities.IsFriend(iEntIdx)
+		|| Vars::Aimbot::General::Ignore.Value & Vars::Aimbot::General::IgnoreEnum::Party && H::Entities.InParty(iEntIdx)
+		|| Vars::Aimbot::General::Ignore.Value & Vars::Aimbot::General::IgnoreEnum::Invulnerable && pPlayer->IsInvulnerable() && G::SavedDefIndexes[SLOT_MELEE] != Heavy_t_TheHolidayPunch
+		|| Vars::Aimbot::General::Ignore.Value & Vars::Aimbot::General::IgnoreEnum::Invisible && pPlayer->m_flInvisibility() && pPlayer->m_flInvisibility() >= Vars::Aimbot::General::IgnoreInvisible.Value / 100.f
+		|| Vars::Aimbot::General::Ignore.Value & Vars::Aimbot::General::IgnoreEnum::DeadRinger && pPlayer->m_bFeignDeathReady()
+		|| Vars::Aimbot::General::Ignore.Value & Vars::Aimbot::General::IgnoreEnum::Taunting && pPlayer->IsTaunting()
+		|| Vars::Aimbot::General::Ignore.Value & Vars::Aimbot::General::IgnoreEnum::Disguised && pPlayer->InCond(TF_COND_DISGUISED))
+		return ShouldTargetEnum::DontTarget;
+
+	if (pPlayer->m_iTeamNum() == pLocal->m_iTeamNum())
+		return ShouldTargetEnum::DontTarget;
+
+	if (Vars::Aimbot::General::Ignore.Value & Vars::Aimbot::General::IgnoreEnum::Vaccinator)
+	{
+		switch (SDK::GetWeaponType(pWeapon))
+		{
+		case EWeaponType::HITSCAN:
+			if (pPlayer->InCond(TF_COND_MEDIGUN_UBER_BULLET_RESIST) && SDK::AttribHookValue(0, "mod_pierce_resists_absorbs", pWeapon) != 0)
+				return ShouldTargetEnum::DontTarget;
+			break;
+		case EWeaponType::PROJECTILE:
+			if (pPlayer->InCond(TF_COND_MEDIGUN_UBER_FIRE_RESIST) && (G::SavedWepIds[SLOT_PRIMARY] == TF_WEAPON_FLAMETHROWER && G::SavedWepIds[SLOT_SECONDARY] == TF_WEAPON_FLAREGUN))
+				return ShouldTargetEnum::DontTarget;
+			else if (pPlayer->InCond(TF_COND_MEDIGUN_UBER_BULLET_RESIST) && G::SavedWepIds[SLOT_PRIMARY] == TF_WEAPON_COMPOUND_BOW)
+				return ShouldTargetEnum::DontTarget;
+			else if (pPlayer->InCond(TF_COND_MEDIGUN_UBER_BLAST_RESIST))
+				return ShouldTargetEnum::DontTarget;
+		}
+	}
+
+	return ShouldTargetEnum::Target;
+}
+
+ShouldTargetEnum::ShouldTargetEnum CBotUtils::ShouldTargetBuilding(CTFPlayer* pLocal, int iEntIdx)
+{
+	if (iEntIdx <= 0)
+		return ShouldTargetEnum::DontTarget;
+
+	auto pEntity = I::ClientEntityList->GetClientEntity(iEntIdx)->As<CBaseEntity>();
+	if (!pEntity)
+		return ShouldTargetEnum::Invalid;
+
+	if (!pEntity->IsBuilding())
+		return ShouldTargetEnum::DontTarget;
+
+	auto pBuilding = pEntity->As<CBaseObject>();
+	if (!(Vars::Aimbot::General::Target.Value & Vars::Aimbot::General::TargetEnum::Sentry) && pBuilding->IsSentrygun()
+		|| !(Vars::Aimbot::General::Target.Value & Vars::Aimbot::General::TargetEnum::Dispenser) && pBuilding->IsDispenser()
+		|| !(Vars::Aimbot::General::Target.Value & Vars::Aimbot::General::TargetEnum::Teleporter) && pBuilding->IsTeleporter())
+		return ShouldTargetEnum::Target;
+
+	if (pLocal->m_iTeamNum() == pBuilding->m_iTeamNum())
+		return ShouldTargetEnum::Target;
+
+	auto pOwner = pBuilding->m_hBuilder().Get();
+	if (pOwner)
+	{
+		if (F::PlayerUtils.IsIgnored(pOwner->entindex()))
+			return ShouldTargetEnum::DontTarget;
+
+		if (Vars::Aimbot::General::Ignore.Value & Vars::Aimbot::General::IgnoreEnum::Friends && H::Entities.IsFriend(pOwner->entindex())
+			|| Vars::Aimbot::General::Ignore.Value & Vars::Aimbot::General::IgnoreEnum::Party && H::Entities.InParty(pOwner->entindex()))
+			return ShouldTargetEnum::DontTarget;
+	}
+
+	return ShouldTargetEnum::Target;
+}
+
+bool CBotUtils::GetDormantOrigin(int iIndex, Vector& vOut)
+{
+	if (iIndex <= 0)
+		return false;
+
+	auto pEntity = I::ClientEntityList->GetClientEntity(iIndex)->As<CBaseEntity>();
+	if (!pEntity ||
+		(pEntity->IsPlayer() ? !pEntity->As<CBasePlayer>()->IsAlive() :
+		pEntity->IsBuilding() ? !pEntity->As<CBaseObject>()->m_iHealth() : true))
+		return false;
+
+	if (!pEntity->IsDormant() || H::Entities.GetDormancy(iIndex))
+	{
+		vOut = pEntity->GetAbsOrigin();
+		return true;
+	}
+
+	return false;
+}
+
+ClosestEnemy_t CBotUtils::UpdateCloseEnemies(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
+{
+	m_vCloseEnemies.clear();
+
+	for (auto pEntity : H::Entities.GetGroup(EGroupType::PLAYERS_ENEMIES))
+	{
+		auto pPlayer = pEntity->As<CTFPlayer>();
+		int iEntIndex = pPlayer->entindex();
+		if (!ShouldTarget(pLocal, pWeapon, iEntIndex))
+			continue;
+
+		Vector vOrigin;
+		if (!GetDormantOrigin(iEntIndex, vOrigin))
+			continue;
+
+		m_vCloseEnemies.emplace_back(iEntIndex, pPlayer, pLocal->GetAbsOrigin().DistTo(vOrigin));
+	}
+
+	std::sort(m_vCloseEnemies.begin(), m_vCloseEnemies.end(), [](const ClosestEnemy_t& a, const ClosestEnemy_t& b) -> bool
+			  {
+				  return a.m_flDist < b.m_flDist;
+			  });
+
+	if (m_vCloseEnemies.empty())
+		return {};
+
+	return m_vCloseEnemies.front();
+}
+
+void CBotUtils::UpdateBestSlot(CTFPlayer* pLocal)
+{
+	if (!Vars::Misc::Movement::BotUtils::WeaponSlot.Value)
+	{
+		m_iBestSlot = -1;
+		return;
+	}
+
+	if (Vars::Misc::Movement::BotUtils::WeaponSlot.Value != Vars::Misc::Movement::BotUtils::WeaponSlotEnum::Best)
+	{
+		m_iBestSlot = Vars::Misc::Movement::BotUtils::WeaponSlot.Value - 2;
+		return;
+	}
+
+	switch (pLocal->m_iClass())
+	{
+	case TF_CLASS_SCOUT:
+	{
+		if ((!G::AmmoInSlot[SLOT_PRIMARY].m_iClip &&
+			(!G::AmmoInSlot[SLOT_SECONDARY].m_bUsesAmmo || !G::AmmoInSlot[SLOT_SECONDARY].m_iClip || G::AmmoInSlot[SLOT_SECONDARY].m_iReserve <= G::AmmoInSlot[SLOT_SECONDARY].m_iMaxReserve / 4)) &&
+			m_tClosestEnemy.m_flDist <= 200.f)
+			m_iBestSlot = SLOT_MELEE;
+		else if (G::AmmoInSlot[SLOT_PRIMARY].m_iClip && m_tClosestEnemy.m_flDist <= 800.f)
+			m_iBestSlot = SLOT_PRIMARY;
+		else if (G::AmmoInSlot[SLOT_SECONDARY].m_bUsesAmmo && G::AmmoInSlot[SLOT_SECONDARY].m_iClip)
+			m_iBestSlot = SLOT_SECONDARY;
+		break;
+	}
+	case TF_CLASS_HEAVY:
+	{
+		if (!G::AmmoInSlot[SLOT_PRIMARY].m_iClip && (!G::AmmoInSlot[SLOT_SECONDARY].m_iClip && G::AmmoInSlot[SLOT_SECONDARY].m_iReserve == 0) ||
+			(G::SavedDefIndexes[SLOT_MELEE] == Heavy_t_TheHolidayPunch &&
+			(m_tClosestEnemy.m_pPlayer && !m_tClosestEnemy.m_pPlayer->IsTaunting() && m_tClosestEnemy.m_pPlayer->IsInvulnerable()) && m_tClosestEnemy.m_flDist < 400.f))
+			m_iBestSlot = SLOT_MELEE;
+		else if ((!m_tClosestEnemy.m_pPlayer || m_tClosestEnemy.m_flDist <= 900.f) && G::AmmoInSlot[SLOT_PRIMARY].m_iClip)
+			m_iBestSlot = SLOT_PRIMARY;
+		else if (G::AmmoInSlot[SLOT_SECONDARY].m_bUsesAmmo && G::AmmoInSlot[SLOT_SECONDARY].m_iClip)
+			m_iBestSlot = SLOT_SECONDARY;
+		break;
+	}
+	case TF_CLASS_MEDIC:
+	{
+		auto pSecondaryWeapon = pLocal->GetWeaponFromSlot(SLOT_SECONDARY);
+		if (!pSecondaryWeapon)
+			return;
+
+		if (pSecondaryWeapon->As<CWeaponMedigun>()->m_hHealingTarget() || HasMedigunTargets(pLocal, pSecondaryWeapon))
+			m_iBestSlot = SLOT_SECONDARY;
+		else if (!G::AmmoInSlot[SLOT_PRIMARY].m_iClip || (m_tClosestEnemy.m_flDist <= 400.f && m_tClosestEnemy.m_pPlayer))
+			m_iBestSlot = SLOT_MELEE;
+		else
+			m_iBestSlot = SLOT_PRIMARY;
+		break;
+	}
+	case TF_CLASS_SPY:
+	{
+		if (m_tClosestEnemy.m_flDist <= 250.f && m_tClosestEnemy.m_pPlayer)
+			m_iBestSlot = SLOT_MELEE;
+		else if (G::AmmoInSlot[SLOT_PRIMARY].m_iClip || G::AmmoInSlot[SLOT_PRIMARY].m_iReserve)
+			m_iBestSlot = SLOT_PRIMARY;
+		break;
+	}
+	case TF_CLASS_SNIPER:
+	{
+		int iPlayerLowHp = m_tClosestEnemy.m_pPlayer ? (m_tClosestEnemy.m_pPlayer->m_iHealth() < m_tClosestEnemy.m_pPlayer->GetMaxHealth() * 0.35f ? 2 : m_tClosestEnemy.m_pPlayer->m_iHealth() < m_tClosestEnemy.m_pPlayer->GetMaxHealth() * 0.75f) : -1;
+		if (!G::AmmoInSlot[SLOT_PRIMARY].m_iClip && !G::AmmoInSlot[SLOT_SECONDARY].m_iClip || (m_tClosestEnemy.m_flDist <= 200.f && m_tClosestEnemy.m_pPlayer))
+			m_iBestSlot = SLOT_MELEE;
+		else if (G::AmmoInSlot[SLOT_SECONDARY].m_bUsesAmmo && (G::AmmoInSlot[SLOT_SECONDARY].m_iClip || G::AmmoInSlot[SLOT_SECONDARY].m_iReserve) && (m_tClosestEnemy.m_flDist <= 300.f && iPlayerLowHp > 1))
+			m_iBestSlot = SLOT_SECONDARY;
+
+		else if (m_iCurrentSlot < 2 && m_iCurrentSlot != -1 && G::AmmoInSlot[m_iCurrentSlot].m_bUsesAmmo && G::AmmoInSlot[m_iCurrentSlot].m_iClip && (m_tClosestEnemy.m_flDist <= 800.f && iPlayerLowHp > 1))
+			break;
+		else if (G::AmmoInSlot[SLOT_PRIMARY].m_iClip)
+			m_iBestSlot = SLOT_PRIMARY;
+		break;
+	}
+	case TF_CLASS_PYRO:
+	{
+		if (!G::AmmoInSlot[SLOT_PRIMARY].m_iClip && (!G::AmmoInSlot[SLOT_SECONDARY].m_iClip && G::AmmoInSlot[SLOT_SECONDARY].m_bUsesAmmo &&
+			G::AmmoInSlot[SLOT_SECONDARY].m_iReserve <= G::AmmoInSlot[SLOT_SECONDARY].m_iMaxReserve / 4) &&
+			(m_tClosestEnemy.m_pPlayer && m_tClosestEnemy.m_flDist <= 300.f))
+			m_iBestSlot = SLOT_MELEE;
+		else if (G::AmmoInSlot[SLOT_PRIMARY].m_iClip && (m_tClosestEnemy.m_flDist <= 550.f || !m_tClosestEnemy.m_pPlayer))
+			m_iBestSlot = SLOT_PRIMARY;
+		else if (G::AmmoInSlot[SLOT_SECONDARY].m_iClip)
+			m_iBestSlot = SLOT_SECONDARY;
+		break;
+	}
+	case TF_CLASS_SOLDIER:
+	{
+		auto pEnemyWeapon = m_tClosestEnemy.m_pPlayer ? m_tClosestEnemy.m_pPlayer->m_hActiveWeapon().Get()->As<CTFWeaponBase>() : nullptr;
+		bool bEnemyCanAirblast = pEnemyWeapon && pEnemyWeapon->GetWeaponID() == TF_WEAPON_FLAMETHROWER && pEnemyWeapon->m_iItemDefinitionIndex() != Pyro_m_ThePhlogistinator;
+		bool bEnemyClose = m_tClosestEnemy.m_pPlayer && m_tClosestEnemy.m_flDist <= 250.f;
+		if ((m_iCurrentSlot != SLOT_PRIMARY || G::AmmoInSlot[SLOT_PRIMARY].m_bUsesAmmo && !G::AmmoInSlot[SLOT_PRIMARY].m_iClip && !G::AmmoInSlot[SLOT_PRIMARY].m_iReserve) && bEnemyClose && (m_tClosestEnemy.m_pPlayer->m_iHealth() < 80 ? !G::AmmoInSlot[SLOT_SECONDARY].m_iClip : m_tClosestEnemy.m_pPlayer->m_iHealth() >= 150 || G::AmmoInSlot[SLOT_SECONDARY].m_iClip < 2))
+			m_iBestSlot = SLOT_MELEE;
+		else if ((!G::AmmoInSlot[SLOT_PRIMARY].m_bUsesAmmo || G::AmmoInSlot[SLOT_SECONDARY].m_iClip) && (bEnemyCanAirblast || (m_tClosestEnemy.m_flDist <= 350.f && m_tClosestEnemy.m_pPlayer && m_tClosestEnemy.m_pPlayer->m_iHealth() <= 125)))
+			m_iBestSlot = SLOT_SECONDARY;
+		else if (!G::AmmoInSlot[SLOT_PRIMARY].m_bUsesAmmo || G::AmmoInSlot[SLOT_PRIMARY].m_iClip)
+			m_iBestSlot = SLOT_PRIMARY;
+		break;
+	}
+	case TF_CLASS_DEMOMAN:
+	{
+		if (!G::AmmoInSlot[SLOT_PRIMARY].m_iClip && (!G::AmmoInSlot[SLOT_SECONDARY].m_bUsesAmmo || !G::AmmoInSlot[SLOT_SECONDARY].m_iClip) && (m_tClosestEnemy.m_pPlayer && m_tClosestEnemy.m_flDist <= 200.f))
+			m_iBestSlot = SLOT_MELEE;
+		else if (G::AmmoInSlot[SLOT_PRIMARY].m_iClip && (m_tClosestEnemy.m_flDist <= 800.f))
+			m_iBestSlot = SLOT_PRIMARY;
+		else if (G::AmmoInSlot[SLOT_SECONDARY].m_bUsesAmmo && (G::AmmoInSlot[SLOT_SECONDARY].m_iClip || G::AmmoInSlot[SLOT_SECONDARY].m_iReserve >= G::AmmoInSlot[SLOT_SECONDARY].m_iMaxReserve / 2))
+			m_iBestSlot = SLOT_SECONDARY;
+		break;
+	}
+	case TF_CLASS_ENGINEER:
+	{
+		if (G::AmmoInSlot[SLOT_PRIMARY].m_bUsesAmmo && !G::AmmoInSlot[SLOT_PRIMARY].m_iClip && !G::AmmoInSlot[SLOT_SECONDARY].m_iClip && (m_tClosestEnemy.m_pPlayer && m_tClosestEnemy.m_flDist <= 200.f))
+			m_iBestSlot = SLOT_MELEE;
+		else if ((!G::AmmoInSlot[SLOT_PRIMARY].m_bUsesAmmo || G::AmmoInSlot[SLOT_PRIMARY].m_iClip || G::AmmoInSlot[SLOT_PRIMARY].m_iReserve) && (m_tClosestEnemy.m_pPlayer && m_tClosestEnemy.m_flDist <= 500.f))
+			m_iBestSlot = SLOT_PRIMARY;
+		else if (!G::AmmoInSlot[SLOT_PRIMARY].m_bUsesAmmo || G::AmmoInSlot[SLOT_SECONDARY].m_iClip || G::AmmoInSlot[SLOT_SECONDARY].m_iReserve)
+			m_iBestSlot = SLOT_SECONDARY;
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+void CBotUtils::SetSlot(CTFPlayer* pLocal, int iSlot)
+{
+	if (iSlot > -1)
+	{
+		auto sCommand = "slot" + std::to_string(iSlot+1);
+		if (m_iCurrentSlot != iSlot)
+			I::EngineClient->ClientCmd_Unrestricted(sCommand.c_str());
+	}
+}
+
+void CBotUtils::DoSlowAim(Vec3& vWishAngles, float flSpeed, Vec3 vPreviousAngles)
+{
+
+	if (vPreviousAngles.y != vWishAngles.y)
+	{
+		Vec3 vSlowDelta = vWishAngles - vPreviousAngles;
+
+		while (vSlowDelta.y > 180)
+			vSlowDelta.y -= 360;
+		while (vSlowDelta.y < -180)
+			vSlowDelta.y += 360;
+
+		vSlowDelta /= flSpeed;
+		vWishAngles = vPreviousAngles + vSlowDelta;
+
+
+		Math::ClampAngles(vWishAngles);
+	}
+}
+
+void CBotUtils::LookAtPath(CUserCmd* pCmd, Vec2 vDest, Vec3 vLocalEyePos, bool bSilent)
+{
+	Vec3 vWishAng{ vDest.x, vDest.y, vLocalEyePos.z };
+	vWishAng = Math::CalcAngle(vLocalEyePos, vWishAng);
+
+	DoSlowAim(vWishAng, static_cast<float>(Vars::Misc::Movement::BotUtils::LookAtPathSpeed.Value), m_vLastAngles);
+	if (bSilent)
+		pCmd->viewangles = vWishAng;
+	else
+		I::EngineClient->SetViewAngles(vWishAng);
+	m_vLastAngles = vWishAng;
+}
+
+void CBotUtils::LookAtPath(CUserCmd* pCmd, Vec3 vWishAngles, Vec3 vLocalEyePos, bool bSilent, bool bSmooth)
+{
+	if (bSmooth)
+		DoSlowAim(vWishAngles, 25.f, m_vLastAngles);
+
+	if (bSilent)
+		pCmd->viewangles = vWishAngles;
+	else
+		I::EngineClient->SetViewAngles(vWishAngles);
+	m_vLastAngles = vWishAngles;
+}
+
+void CBotUtils::AutoScope(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
+{
+	static bool bKeep = false;
+	static bool bShouldClearCache = false;
+	static Timer tScopeTimer{};
+	bool bIsClassic = pWeapon->GetWeaponID() == TF_WEAPON_SNIPERRIFLE_CLASSIC;
+	if (!Vars::Misc::Movement::BotUtils::AutoScope.Value || pWeapon->GetWeaponID() != TF_WEAPON_SNIPERRIFLE && !bIsClassic && pWeapon->GetWeaponID() != TF_WEAPON_SNIPERRIFLE_DECAP)
+	{
+		bKeep = false;
+		m_mAutoScopeCache.clear();
+		return;
+	}
+
+	if (!Vars::Misc::Movement::BotUtils::AutoScopeUseCachedResults.Value)
+		bShouldClearCache = true;
+
+	if (bShouldClearCache)
+	{
+		m_mAutoScopeCache.clear();
+		bShouldClearCache = false;
+	}
+	else if (m_mAutoScopeCache.size())
+		bShouldClearCache = true;
+
+	if (bIsClassic)
+	{
+		if (bKeep)
+		{
+			if (!(pCmd->buttons & IN_ATTACK))
+				pCmd->buttons |= IN_ATTACK;
+			if (tScopeTimer.Check(Vars::Misc::Movement::BotUtils::AutoScopeCancelTime.Value))
+				pCmd->buttons |= IN_JUMP;
+		}
+		if (!pLocal->OnSolid() && !(pCmd->buttons & IN_ATTACK))
+			bKeep = false;
+	}
+	else
+	{
+		if (bKeep)
+		{
+			if (pLocal->InCond(TF_COND_ZOOMED))
+			{
+				if (tScopeTimer.Check(Vars::Misc::Movement::BotUtils::AutoScopeCancelTime.Value))
+				{
+					bKeep = false;
+					pCmd->buttons |= IN_ATTACK2;
+					return;
+				}
+			}
+		}
+	}
+
+	CNavArea* pCurrentDestinationArea = nullptr;
+	auto pCrumbs = F::NavEngine.GetCrumbs();
+	if (pCrumbs->size() > 4)
+		pCurrentDestinationArea = pCrumbs->at(4).m_pNavArea;
+
+	auto vLocalOrigin = pLocal->GetAbsOrigin();
+	auto pLocalNav = pCurrentDestinationArea ? pCurrentDestinationArea : F::NavEngine.FindClosestNavArea(vLocalOrigin);
+	if (!pLocalNav)
+		return;
+
+	Vector vFrom = pLocalNav->m_vCenter;
+	vFrom.z += PLAYER_JUMP_HEIGHT;
+
+	std::vector<std::pair<CBaseEntity*, float>> vEnemiesSorted;
+
+	for (auto pEnemy : H::Entities.GetGroup(EGroupType::PLAYERS_ENEMIES))
+	{
+		if (pEnemy->IsDormant())
+			continue;
+
+		if (!ShouldTarget(pLocal, pWeapon, pEnemy->entindex()))
+			continue;
+
+		vEnemiesSorted.emplace_back(pEnemy, pEnemy->GetAbsOrigin().DistToSqr(vLocalOrigin));
+	}
+
+
+	for (auto pEnemyBuilding : H::Entities.GetGroup(EGroupType::BUILDINGS_ENEMIES))
+	{
+		if (pEnemyBuilding->IsDormant())
+			continue;
+
+		if (!ShouldTargetBuilding(pLocal, pEnemyBuilding->entindex()))
+			continue;
+
+		vEnemiesSorted.emplace_back(pEnemyBuilding, pEnemyBuilding->GetAbsOrigin().DistToSqr(vLocalOrigin));
+	}
+
+	if (vEnemiesSorted.empty())
+		return;
+
+	std::sort(vEnemiesSorted.begin(), vEnemiesSorted.end(), [&](std::pair<CBaseEntity*, float> a, std::pair<CBaseEntity*, float> b) -> bool { return a.second < b.second; });
+
+	auto CheckVisibility = [&](const Vec3& vTo, int iEntIndex) -> bool
+		{
+			CGameTrace trace = {};
+			CTraceFilterWorldAndPropsOnly filter = {};
+
+
+			SDK::Trace(Vector(vLocalOrigin.x, vLocalOrigin.y, vLocalOrigin.z + PLAYER_JUMP_HEIGHT), vTo, MASK_SHOT | CONTENTS_GRATE, &filter, &trace);
+			bool bHit = trace.fraction == 1.0f;
+			if (!bHit)
+			{
+
+				SDK::Trace(vFrom, vTo, MASK_SHOT | CONTENTS_GRATE, &filter, &trace);
+				bHit = trace.fraction == 1.0f;
+			}
+
+			if (iEntIndex != -1)
+				m_mAutoScopeCache[iEntIndex] = bHit;
+
+			if (bHit)
+			{
+				if (bIsClassic)
+					pCmd->buttons |= IN_ATTACK;
+				else if (!pLocal->InCond(TF_COND_ZOOMED) && !(pCmd->buttons & IN_ATTACK2))
+					pCmd->buttons |= IN_ATTACK2;
+
+				tScopeTimer.Update();
+				return bKeep = true;
+			}
+			return false;
+		};
+
+	bool bSimple = Vars::Misc::Movement::BotUtils::AutoScope.Value == Vars::Misc::Movement::BotUtils::AutoScopeEnum::Simple;
+
+	int iMaxTicks = TIME_TO_TICKS(0.5f);
+	MoveStorage tStorage;
+	for (auto [pEnemy, _] : vEnemiesSorted)
+	{
+		int iEntIndex = Vars::Misc::Movement::BotUtils::AutoScopeUseCachedResults.Value ? pEnemy->entindex() : -1;
+		if (m_mAutoScopeCache.contains(iEntIndex))
+		{
+			if (m_mAutoScopeCache[iEntIndex])
+			{
+				if (bIsClassic)
+					pCmd->buttons |= IN_ATTACK;
+				else if (!pLocal->InCond(TF_COND_ZOOMED) && !(pCmd->buttons & IN_ATTACK2))
+					pCmd->buttons |= IN_ATTACK2;
+
+				tScopeTimer.Update();
+				bKeep = true;
+				break;
+			}
+			continue;
+		}
+
+		Vector vNonPredictedPos = pEnemy->GetAbsOrigin();
+		vNonPredictedPos.z += PLAYER_JUMP_HEIGHT;
+		if (CheckVisibility(vNonPredictedPos, iEntIndex))
+			return;
+
+		if (!bSimple)
+		{
+			F::MoveSim.Initialize(pEnemy, tStorage, false);
+			if (tStorage.m_bFailed)
+			{
+				F::MoveSim.Restore(tStorage);
+				continue;
+			}
+
+			for (int i = 0; i < iMaxTicks; i++)
+				F::MoveSim.RunTick(tStorage);
+		}
+
+		bool bResult = false;
+		Vector vPredictedPos = bSimple ? pEnemy->GetAbsOrigin() + pEnemy->GetAbsVelocity() * TICKS_TO_TIME(iMaxTicks) : tStorage.m_vPredictedOrigin;
+
+		auto pTargetNav = F::NavEngine.FindClosestNavArea(vPredictedPos, false);
+		if (pTargetNav)
+		{
+			Vector vTo = pTargetNav->m_vCenter;
+
+
+			if (!pEnemy->As<CBasePlayer>()->OnSolid() && vTo.DistToSqr(vPredictedPos) >= pow(400.f, 2))
+				vTo = vPredictedPos;
+
+			vTo.z += PLAYER_JUMP_HEIGHT;
+			bResult = CheckVisibility(vTo, iEntIndex);
+		}
+		if (!bSimple)
+			F::MoveSim.Restore(tStorage);
+
+		if (bResult)
+			break;
+	}
+}
+
+void CBotUtils::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
+{
+	if ((!Vars::Misc::Movement::NavBot::Enabled.Value && !(Vars::Misc::Movement::FollowBot::Enabled.Value && Vars::Misc::Movement::FollowBot::Targets.Value)) ||
+		!pLocal->IsAlive() || !pWeapon)
+	{
+		Reset();
+		return;
+	}
+
+	m_tClosestEnemy = UpdateCloseEnemies(pLocal, pWeapon);
+	m_iCurrentSlot = pWeapon->GetSlot();
+	UpdateBestSlot(pLocal);
+
+	if (!F::NavEngine.IsNavMeshLoaded() || (pCmd->buttons & (IN_FORWARD | IN_BACK | IN_MOVERIGHT | IN_MOVELEFT)))
+	{
+		m_mAutoScopeCache.clear();
+		return;
+	}
+
+	AutoScope(pLocal, pWeapon, pCmd);
+
+
+	if (pWeapon->GetWeaponID() == TF_WEAPON_MINIGUN)
+	{
+		static Timer tSpinupTimer{};
+		if (m_tClosestEnemy.m_pPlayer && m_tClosestEnemy.m_pPlayer->IsAlive() && !m_tClosestEnemy.m_pPlayer->IsInvulnerable())
+		{
+			if (G::AimTarget.m_iEntIndex && G::AimTarget.m_iDuration || m_tClosestEnemy.m_flDist <= 800.f)
+				tSpinupTimer.Update();
+			if (!tSpinupTimer.Check(3.f))
+				pCmd->buttons |= IN_ATTACK2;
+		}
+	}
+}
+
+void CBotUtils::Reset()
+{
+	m_mAutoScopeCache.clear();
+	m_vCloseEnemies.clear();
+	m_tClosestEnemy = {};
+	m_iBestSlot = -1;
+	m_iCurrentSlot = -1;
+}

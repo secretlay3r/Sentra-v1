@@ -1,0 +1,39 @@
+#include "../SDK/SDK.h"
+
+#include "../Features/Visuals/Chams/Chams.h"
+#include "../Features/Visuals/Glow/Glow.h"
+#include "../Features/Visuals/CameraWindow/CameraWindow.h"
+#include "../Features/Visuals/Visuals.h"
+#include "../Features/Visuals/Materials/Materials.h"
+#include "../Features/Extras/Extras.h"
+
+MAKE_HOOK(CClientModeShared_DoPostScreenSpaceEffects, U::Memory.GetVirtual(I::ClientModeShared, 39), bool,
+	void* rcx, const CViewSetup* pSetup)
+{
+#ifdef DEBUG_HOOKS
+	if (!Vars::Hooks::CClientModeShared_DoPostScreenSpaceEffects[DEFAULT_BIND])
+		return CALL_ORIGINAL(rcx, pSetup);
+#endif
+
+	if (SDK::CleanScreenshot())
+		return CALL_ORIGINAL(rcx, pSetup);
+
+	auto pLocal = H::Entities.GetLocal();
+	auto pWeapon = H::Entities.GetWeapon();
+	if (pLocal && pWeapon)
+		F::Visuals.ProjectileTrace(pLocal, pWeapon);
+
+	if (!F::CameraWindow.m_bDrawing)
+	{
+		F::Visuals.DrawEffects();
+		F::Extras.Draw3D(pLocal);  // Kill Effects 3D drawing
+		F::Chams.m_mEntities.clear();
+		if (!I::EngineVGui->IsGameUIVisible() && F::Materials.m_bLoaded)
+		{
+			F::Chams.RenderMain();
+			F::Glow.RenderMain();
+		}
+	}
+
+	return CALL_ORIGINAL(rcx, pSetup);
+}
