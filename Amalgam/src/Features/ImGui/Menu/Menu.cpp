@@ -5301,6 +5301,16 @@ void CMenu::MenuSettings(int iTab)
 			FText("Fast Projectile option added for instant shooting (Aimbot > Projectile)");
 			FText("");
 			FText("Guys Remeber Cheating Is about vanity");
+			FText("");
+			PushStyleColor(ImGuiCol_Text, F::Render.Accent.Value);
+			FText("Source: github.com/secretlay3r");
+			PopStyleColor();
+			if (IsItemHovered())
+			{
+				SetMouseCursor(ImGuiMouseCursor_Hand);
+				if (IsMouseClicked(ImGuiMouseButton_Left))
+					ShellExecuteA(NULL, NULL, "https://github.com/secretlay3r", NULL, NULL, SW_SHOWNORMAL);
+			}
 		} EndSection();
 		break;
 	}
